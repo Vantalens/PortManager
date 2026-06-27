@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/lxn/walk"
@@ -27,16 +26,16 @@ type App struct {
 	wasMinimized bool
 	fixingBounds bool
 
-	mw           *walk.MainWindow
-	notifyIcon   *walk.NotifyIcon
-	appIcon      *walk.Icon
-	titleLabel   *walk.Label
-	statusLabel  *walk.Label
-	countLabel   *walk.Label
-	results      *walk.ListBox
-	startupCheck *walk.CheckBox
-	portItems    []core.PortInfo
-	exiting      bool
+	mw                   *walk.MainWindow
+	notifyIcon           *walk.NotifyIcon
+	appIcon              *walk.Icon
+	titleLabel           *walk.Label
+	statusLabel          *walk.Label
+	results              *walk.ListBox
+	startupCheck         *walk.CheckBox
+	portItems            []core.PortInfo
+	exiting              bool
+	updatingStartupCheck bool
 }
 
 func NewApp() *App {
@@ -78,7 +77,7 @@ func (a *App) Run() error {
 				Children: []Widget{
 					Label{AssignTo: &a.titleLabel, Text: "PortManager", Font: Font{Family: headingFontFamily, PointSize: 18}, TextColor: headingColor},
 					HSpacer{},
-					Label{Text: "v1.1.0", Font: Font{Family: bodyFontFamily, PointSize: 9}, TextColor: mutedColor},
+					Label{Text: "v1.1.1", Font: Font{Family: bodyFontFamily, PointSize: 9}, TextColor: mutedColor},
 				},
 			},
 			Composite{
@@ -123,25 +122,19 @@ func (a *App) Run() error {
 				Layout:        VBox{Margins: Margins{Left: 14, Top: 10, Right: 14, Bottom: 10}, Spacing: 8},
 				StretchFactor: 1,
 				Children: []Widget{
-					Composite{
-						Layout: HBox{},
-						Children: []Widget{
-							Label{Text: "扫描结果", Font: Font{Family: headingFontFamily, PointSize: 12}, TextColor: headingColor},
-							HSpacer{},
-							Label{AssignTo: &a.countLabel, Text: "0", Font: Font{Family: headingFontFamily, PointSize: 16}, TextColor: headingColor},
-						},
-					},
+					Label{Text: "扫描结果", Font: Font{Family: headingFontFamily, PointSize: 12}, TextColor: headingColor},
 					ListBox{
-						AssignTo:      &a.results,
-						Font:          Font{Family: bodyFontFamily, PointSize: 10},
-						MinSize:       Size{Height: 200},
-						Model:         []string{},
-						StretchFactor: 1,
+						AssignTo:        &a.results,
+						Font:            Font{Family: "Consolas", PointSize: 10},
+						MinSize:         Size{Height: 200},
+						Model:           []string{},
+						StretchFactor:   1,
+						OnItemActivated: func() { a.showSelectedPortInsight() },
 						ContextMenuItems: []MenuItem{
-							Action{Text: "查看端口信息与建议", OnTriggered: func() { a.showSelectedPortInsight() }},
+							Action{Text: "查看详情", OnTriggered: func() { a.showSelectedPortInsight() }},
 						},
 					},
-					Label{Text: "提示: 先选中条目，再执行关闭或右键分析", Font: Font{Family: bodyFontFamily, PointSize: 9}, TextColor: mutedColor},
+					Label{Text: "提示: 双击查看详情；关闭前请确认推荐依据", Font: Font{Family: bodyFontFamily, PointSize: 9}, TextColor: mutedColor},
 				},
 			},
 			Composite{
@@ -158,6 +151,9 @@ func (a *App) Run() error {
 								Font:     Font{Family: bodyFontFamily, PointSize: 10},
 								Checked:  util.IsAutoStartupEnabled(),
 								OnCheckedChanged: func() {
+									if a.updatingStartupCheck {
+										return
+									}
 									go a.toggleStartup(a.startupCheck.Checked())
 								},
 							},
@@ -489,7 +485,6 @@ func fontNameExists(installed []string, family string) bool {
 }
 
 func (a *App) scanPorts(mode core.ScanMode) {
-	startAt := time.Now()
 
 	a.mu.Lock()
 	if a.scanning {
@@ -503,12 +498,14 @@ func (a *App) scanPorts(mode core.ScanMode) {
 	a.mu.Unlock()
 
 	modeLabel := "全面扫描"
+	modeDescription := "检查所有监听端口"
 	if mode == core.ScanModeQuick {
 		modeLabel = "快速扫描"
+		modeDescription = "检查高风险和系统保护端口"
 	}
 
 	a.runOnUI(func() {
-		a.statusLabel.SetText(fmt.Sprintf("正在%s，请稍候...", modeLabel))
+		a.statusLabel.SetText(fmt.Sprintf("正在%s：%s...", modeLabel, modeDescription))
 	})
 
 	ports, err := a.monitor.ScanPortsWithMode(mode)
@@ -523,7 +520,7 @@ func (a *App) scanPorts(mode core.ScanMode) {
 
 	a.runOnUI(func() {
 		a.refreshResults(ports)
-		a.statusLabel.SetText(fmt.Sprintf("%s完成，发现 %d 个开放端口，耗时 %d ms", modeLabel, len(ports), time.Since(startAt).Milliseconds()))
+		a.statusLabel.SetText(fmt.Sprintf("%s完成：%s，发现 %d 个监听端口", modeLabel, modeDescription, len(ports)))
 	})
 
 	a.finishScan()
@@ -531,7 +528,6 @@ func (a *App) scanPorts(mode core.ScanMode) {
 
 func (a *App) refreshResults(ports []core.PortInfo) {
 	a.portItems = append(a.portItems[:0], ports...)
-	a.countLabel.SetText(fmt.Sprintf("%d", len(ports)))
 
 	items := make([]string, 0, len(ports))
 	for _, port := range ports {
@@ -560,7 +556,7 @@ func (a *App) closeSelectedPort() {
 		return
 	}
 
-	port := a.portItems[index].Port
+	port := a.portItems[index]
 	go a.closePort(port)
 }
 
@@ -603,12 +599,12 @@ func (a *App) showSelectedPortInsight() {
 	walk.MsgBox(a.mw, fmt.Sprintf("端口 %d 分析", insight.Port), strings.Join(lines, "\n"), icon)
 }
 
-func (a *App) closePort(port int) {
+func (a *App) closePort(port core.PortInfo) {
 	a.runOnUI(func() {
-		a.statusLabel.SetText(fmt.Sprintf("正在关闭端口 %d...", port))
+		a.statusLabel.SetText(fmt.Sprintf("正在关闭端口 %d...", port.Port))
 	})
 
-	if err := core.ClosePort(port); err != nil {
+	if err := core.ClosePortInfo(port); err != nil {
 		a.runOnUI(func() {
 			a.statusLabel.SetText(fmt.Sprintf("关闭失败：%v", err))
 			walk.MsgBox(a.mw, "关闭失败", err.Error(), walk.MsgBoxIconError)
@@ -617,7 +613,7 @@ func (a *App) closePort(port int) {
 	}
 
 	a.runOnUI(func() {
-		a.statusLabel.SetText(fmt.Sprintf("端口 %d 已关闭", port))
+		a.statusLabel.SetText(fmt.Sprintf("端口 %d 已关闭", port.Port))
 	})
 
 	go a.scanPorts(core.ScanModeFull)
@@ -635,7 +631,9 @@ func (a *App) toggleStartup(enabled bool) {
 		a.runOnUI(func() {
 			a.statusLabel.SetText(fmt.Sprintf("更新自启动失败：%v", err))
 			if a.startupCheck != nil {
+				a.updatingStartupCheck = true
 				a.startupCheck.SetChecked(!enabled)
+				a.updatingStartupCheck = false
 			}
 			walk.MsgBox(a.mw, "更新失败", err.Error(), walk.MsgBoxIconError)
 		})
@@ -665,10 +663,10 @@ func (a *App) showAbout() {
 		"- 快速扫描 / 全面扫描",
 		"- 查看占用进程与 PID",
 		"- 一键关闭端口",
-		"- 右键查看端口信息与建议",
+		"- 双击查看端口信息与建议",
 		"- 开机自启动",
 		"",
-		"当前版本：v1.1.0",
+		"当前版本：v1.1.1",
 	}, "\n"), walk.MsgBoxIconInformation)
 }
 
@@ -692,16 +690,20 @@ func (a *App) runOnUI(fn func()) {
 }
 
 func buildPortSummary(port core.PortInfo) string {
-	parts := []string{}
-	if port.Protocol != "" {
-		parts = append(parts, port.Protocol)
+	process := port.Process
+	if process == "" {
+		process = "-"
 	}
-	parts = append(parts, fmt.Sprintf("端口 %d", port.Port))
-	if port.Process != "" {
-		parts = append(parts, port.Process)
+	return fmt.Sprintf("%-3s | %-5d | %-24s | PID %-6d", port.Protocol, port.Port, truncateForList(process, 24), port.PID)
+}
+
+func truncateForList(value string, max int) string {
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
 	}
-	if port.PID != 0 {
-		parts = append(parts, fmt.Sprintf("PID %d", port.PID))
+	if max <= 1 {
+		return string(runes[:max])
 	}
-	return strings.Join(parts, " | ")
+	return string(runes[:max-1]) + "."
 }

@@ -2,7 +2,7 @@
 
 PortManager 是一个面向 Windows 的桌面端口管理工具（Go + Walk），用于快速查看监听端口、识别占用进程并执行安全处置。
 
-当前版本：v1.1.0
+当前版本：v1.1.1
 
 ## 功能概览
 
@@ -32,10 +32,10 @@ PortManager 是一个面向 Windows 的桌面端口管理工具（Go + Walk）�
 
 ```powershell
 go mod tidy
-go build -ldflags "-H=windowsgui" -o PortManager.exe .
+.\build_gui.bat
 ```
 
-也可以双击 build_gui.bat。
+构建脚本会先使用 `rsrc.exe` 或 `windres.exe` 嵌入图标和管理员权限 manifest，再编译 `PortManager.exe`。不要直接跳过资源生成步骤，否则直接运行 exe 时可能不会请求管理员权限。
 
 ## 使用流程
 
