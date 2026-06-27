@@ -45,14 +45,6 @@ const (
 	ScanModeFull  ScanMode = "full"
 )
 
-var quickScanPortSet = map[int]struct{}{
-	20: {}, 21: {}, 22: {}, 23: {}, 25: {}, 53: {}, 67: {}, 68: {}, 69: {},
-	80: {}, 110: {}, 123: {}, 135: {}, 137: {}, 138: {}, 139: {}, 143: {},
-	161: {}, 389: {}, 443: {}, 445: {}, 465: {}, 587: {}, 993: {}, 995: {},
-	1433: {}, 1521: {}, 3306: {}, 3389: {}, 5432: {}, 5900: {}, 6379: {},
-	7001: {}, 8000: {}, 8080: {}, 8443: {}, 8888: {}, 9200: {}, 27017: {},
-}
-
 var commonPortUsage = map[int]string{
 	20: "FTP 数据传输", 21: "FTP 控制通道", 22: "SSH 远程登录", 23: "Telnet 远程终端",
 	25: "SMTP 邮件发送", 53: "DNS 解析服务", 67: "DHCP 服务端", 68: "DHCP 客户端",
@@ -67,8 +59,24 @@ var commonPortUsage = map[int]string{
 }
 
 var highRiskPorts = map[int]struct{}{
-	21: {}, 23: {}, 135: {}, 137: {}, 138: {}, 139: {}, 445: {}, 3389: {},
+	21: {}, 23: {}, 3389: {},
 	1433: {}, 1521: {}, 3306: {}, 5432: {}, 6379: {}, 9200: {}, 27017: {},
+}
+
+var protectedWindowsPorts = map[int]string{
+	135: "Windows RPC Endpoint Mapper",
+	137: "NetBIOS Name Service",
+	138: "NetBIOS Datagram Service",
+	139: "NetBIOS Session Service",
+	445: "SMB file sharing",
+}
+
+func isQuickScanPort(port int) bool {
+	if _, risky := highRiskPorts[port]; risky {
+		return true
+	}
+	_, protected := protectedWindowsPorts[port]
+	return protected
 }
 
 type listeningEntry struct {
@@ -104,10 +112,8 @@ func (pm *PortMonitor) ScanPortsWithMode(mode ScanMode) ([]PortInfo, error) {
 			continue
 		}
 
-		if mode == ScanModeQuick {
-			if _, exists := quickScanPortSet[port]; !exists {
-				continue
-			}
+		if mode == ScanModeQuick && !isQuickScanPort(port) {
+			continue
 		}
 
 		prepared = append(prepared, preparedEntry{Entry: entry, Port: port})
@@ -293,6 +299,18 @@ func extractPort(localAddr string) (int, bool) {
 
 // ClosePort 关闭端口
 func ClosePort(port int) error {
+	return closePort(PortInfo{Port: port, Protocol: "TCP"})
+}
+
+func ClosePortInfo(info PortInfo) error {
+	return closePort(info)
+}
+
+func closePort(info PortInfo) error {
+	if err := validateCloseAllowed(info); err != nil {
+		return err
+	}
+
 	cmd := exec.Command("netstat", "-ano")
 	applyHiddenWindow(cmd)
 	output, err := cmd.Output()
@@ -301,23 +319,8 @@ func ClosePort(port int) error {
 	}
 
 	decoded := decodeWindowsOutput(output)
-	for _, line := range strings.Split(strings.ReplaceAll(decoded, "\r", ""), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 5 || strings.ToUpper(fields[0]) != "TCP" {
-			continue
-		}
-
-		entryPort, ok := extractPort(fields[1])
-		if !ok || entryPort != port || !isListeningState(fields[3]) {
-			continue
-		}
-
-		pidStr := fields[4]
+	lines := strings.Split(strings.ReplaceAll(decoded, "\r", ""), "\n")
+	if pidStr, ok := findCloseTarget(lines, info); ok {
 		killCmd := exec.Command("taskkill", "/PID", pidStr, "/F")
 		applyHiddenWindow(killCmd)
 		if err := killCmd.Run(); err == nil {
@@ -325,7 +328,75 @@ func ClosePort(port int) error {
 		}
 	}
 
-	return fmt.Errorf("failed to close port %d", port)
+	if info.PID != 0 || info.Protocol != "" {
+		return fmt.Errorf("failed to close %s port %d for PID %d", strings.ToUpper(info.Protocol), info.Port, info.PID)
+	}
+	return fmt.Errorf("failed to close port %d", info.Port)
+}
+
+func findCloseTarget(lines []string, target PortInfo) (string, bool) {
+	expectedProtocol := strings.ToUpper(strings.TrimSpace(target.Protocol))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+
+		proto := strings.ToUpper(fields[0])
+		if expectedProtocol != "" && proto != expectedProtocol {
+			continue
+		}
+
+		var local, pidField string
+		switch proto {
+		case "TCP":
+			if len(fields) < 5 || !isListeningState(fields[3]) {
+				continue
+			}
+			local = fields[1]
+			pidField = fields[4]
+		case "UDP":
+			local = fields[1]
+			pidField = fields[len(fields)-1]
+		default:
+			continue
+		}
+
+		entryPort, ok := extractPort(local)
+		if !ok || entryPort != target.Port {
+			continue
+		}
+
+		pid, pidErr := strconv.ParseInt(pidField, 10, 32)
+		if pidErr != nil {
+			continue
+		}
+		if target.PID != 0 && int32(pid) != target.PID {
+			continue
+		}
+
+		return pidField, true
+	}
+
+	return "", false
+}
+
+func validateCloseAllowed(info PortInfo) error {
+	if service, protected := protectedWindowsPorts[info.Port]; protected {
+		return fmt.Errorf("refusing to close Windows system port %d (%s); closing it can destabilize Windows", info.Port, service)
+	}
+
+	proc := strings.ToLower(strings.TrimSpace(info.Process))
+	if proc == "system" || strings.Contains(proc, "svchost") || strings.Contains(proc, "lsass") {
+		return fmt.Errorf("refusing to close system process port %d for %s", info.Port, info.Process)
+	}
+
+	return nil
 }
 
 func BuildPortInsight(info PortInfo) (PortInsight, error) {
@@ -434,28 +505,32 @@ func countActiveConnections(port int, pid int32, protocol string) (int, error) {
 }
 
 func evaluateRecommendation(info PortInfo, activeConn int) (string, string) {
+	if service, protected := protectedWindowsPorts[info.Port]; protected {
+		return "建议开启", fmt.Sprintf("分级：系统保护端口。%d 是 %s 使用的 Windows 系统端口，关闭可能导致系统网络、登录或服务管理异常。", info.Port, service)
+	}
+
 	proc := strings.ToLower(info.Process)
 	if proc == "system" || strings.Contains(proc, "svchost") || strings.Contains(proc, "lsass") {
-		return "建议开启", "该端口由系统核心进程占用，关闭可能影响系统功能。"
+		return "建议开启", "分级：系统进程端口。该端口由系统核心进程占用，关闭可能影响系统功能。"
 	}
 
 	if activeConn > 20 {
-		return "建议开启", "端口当前活跃连接较多，正在承担业务流量。"
+		return "建议开启", "分级：业务活跃端口。端口当前活跃连接较多，正在承担业务流量。"
 	}
 
 	if _, risky := highRiskPorts[info.Port]; risky && activeConn == 0 {
-		return "建议关闭", "该端口属于高风险服务端口且当前空闲，建议关闭以降低暴露面。"
+		return "建议关闭", "分级：高风险暴露端口。该端口常用于远程登录、数据库、缓存或管理服务，当前无活跃连接；确认不是必要服务后再关闭。"
 	}
 
 	if activeConn == 0 {
-		return "建议关闭", "端口当前无活跃连接，若非明确需要可关闭。"
+		return "需要确认", "分级：普通或未知服务端口。仅凭当前无活跃连接不能判断可以关闭，请先确认该进程用途。"
 	}
 
 	if activeConn <= 3 {
-		return "无需操作", "端口存在少量连接，建议先观察后再处理。"
+		return "无需操作", "分级：普通使用中端口。端口存在少量连接，建议先观察后再处理。"
 	}
 
-	return "建议开启", "端口处于正常使用状态，建议保持开启。"
+	return "建议开启", "分级：正常使用端口。端口处于正常使用状态，建议保持开启。"
 }
 
 func decodeWindowsOutput(output []byte) string {
